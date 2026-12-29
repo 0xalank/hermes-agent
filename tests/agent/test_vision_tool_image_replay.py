@@ -106,13 +106,23 @@ def test_no_tool_image_goes_to_a_route_that_refuses_them():
                    {"id": "c", "type": "function", "function": {"name": "vision_analyze", "arguments": "{}"}}]},
                {"role": "tool", "tool_call_id": "c", "content": f"{hint}\n[screenshot]"},
                {"role": "user", "content": "and now?"}]
-    xiaomi, refused = _Claude(), _Claude()
+    xiaomi, refused, gemini_old = _Claude(), _Claude(), _Claude()
     xiaomi.provider, xiaomi.model = "xiaomi", "mimo-v2.5"
     refused._no_list_tool_content_models = {(refused.provider, refused.model)}
+    gemini_old.provider, gemini_old.model = "gemini", "gemini-2.5-pro"
 
     assert "base64," in json.dumps(_request(history))
     assert "base64," not in json.dumps(_request(history, xiaomi))
     assert "base64," not in json.dumps(_request(history, refused))
+    assert "base64," not in json.dumps(_request(history, gemini_old))
+
+    # A same-model fallback can change only the endpoint within the current turn.
+    gemini = _Claude()
+    gemini.provider, gemini.model = "gemini", "gemini-helium"
+    native = "https://generativelanguage.googleapis.com/v1beta"
+    for endpoint, allowed in [(native, True), (native + "/openai", False), (native, True)]:
+        gemini.base_url = endpoint
+        assert ("base64," in json.dumps(_request(history, gemini))) is allowed
 
 
 def test_a_changed_kept_copy_never_reaches_the_model():

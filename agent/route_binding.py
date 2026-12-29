@@ -60,6 +60,15 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     return RouteEntryClient(client, model, api_mode_explicit, api_mode, choice if client is not None else None)
 
 
+def republish_runtime_main_if_bound(agent: Any) -> None:
+    """Refresh the turn's runtime-main ContextVar after a route swap (fallback, voice route,
+    or in-place switch) without leaking a binding into an unscoped caller context (#147539)."""
+    from agent.auxiliary_client import _RUNTIME_MAIN_CONTEXT
+    if _RUNTIME_MAIN_CONTEXT.get() is not None:
+        from agent.turn_context import _publish_runtime_main
+        _publish_runtime_main(agent)
+
+
 def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                      commit_pool_choice: bool = True) -> Optional[tuple[str, str]]:
     """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
@@ -140,6 +149,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
     if commit_pool_choice and choice is not None:
         choice.commit()
+    republish_runtime_main_if_bound(agent)
     return old_model, old_provider
 
 
@@ -231,6 +241,7 @@ def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
     # Undo the identity rewrite so the prompt is byte-identical to the stored copy again
     # (prefix cache match).
     rewrite_prompt_model_identity(agent, rt["model"], rt["provider"])
+    republish_runtime_main_if_bound(agent)
 
 
 def reinstall_primary_runtime(

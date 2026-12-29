@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, NamedTuple, Optional
 from urllib.parse import urlparse
 import httpx
+from agent.gemini_model_family import gemini_requires_tool_call_ids
+from agent.gemini_urls import is_gemini_openai_compat_base_url
 from agent.image_replay import retain_tool_image
+from agent.image_routing import _resolve_inference_base_url
 from hermes_dir_acl import make_user_dir
 
 # ``agent.auxiliary_client`` costs ~50 ms cold; only the handlers need it. Both names stay
@@ -528,7 +531,7 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
 # tool-result envelope (the agent loop unwraps it into an OpenAI-style content list on the
 # `tool` role); no aux LLM, no information loss. Providers whose tool results accept image
 # content: Anthropic Messages (and aggregators proxying Claude — assume support), OpenAI
-# Chat/Responses. Gemini is gated on model: only 3.x supports multimodal functionResponse.
+# Chat/Responses. For Gemini both the model generation and the selected endpoint matter.
 _TOOL_RESULT_MEDIA_PROVIDERS = frozenset({
     "openrouter", "nous", "vertex", "bedrock", "anthropic-vertex", "google-vertex",
     "anthropic", "claude", "anthropic-direct",
@@ -562,8 +565,7 @@ def _supports_media_in_tool_results(provider: str, model: str) -> bool:
     if p in _TOOL_RESULT_MEDIA_PROVIDERS:
         return True
     if p in _GEMINI_PROVIDERS:
-        m = model.strip().lower() if isinstance(model, str) else ""
-        return any(tag in m for tag in ("gemini-3", "gemini-pro-3", "gemini-flash-3"))
+        return isinstance(model, str) and gemini_requires_tool_call_ids(model.strip())
     try:
         from providers import get_provider_profile
         profile = get_provider_profile(p)
@@ -572,13 +574,21 @@ def _supports_media_in_tool_results(provider: str, model: str) -> bool:
         return False
 
 
-def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> bool:
+def _accepts_tool_result_images(
+    provider: str, model: str, cfg: Optional[dict[str, Any]], *, base_url: str = "",
+) -> bool:
     """One gate for both native lanes — the ``vision_analyze`` fast path and the ``computer_use`` capture route
-    (#115248): the profile's ``supports_vision_tool_messages=False`` veto first, then either the provider's tool
-    results are known to carry media or the per-model capability lookup (config override → catalog incl. the
-    profile's ``model_capabilities`` → local probes) attests the model as vision-capable."""
+    (#115248): the profile's ``supports_vision_tool_messages=False`` veto first, then provider-specific
+    tool-result gates (Gemini), then either the provider's tool results are known to carry media or the
+    per-model capability lookup (config override → catalog incl. the profile's ``model_capabilities`` →
+    local probes) attests the model as vision-capable."""
     if _profile_rejects_tool_media(provider, model):
         return False
+    p = provider.strip().lower() if isinstance(provider, str) else ""
+    if p in _GEMINI_PROVIDERS:
+        # Google accepts images on user messages over /openai, but rejects them in tool results.
+        endpoint = base_url or _resolve_inference_base_url(cfg, p)
+        return not is_gemini_openai_compat_base_url(endpoint) and _supports_media_in_tool_results(p, model)
     if _supports_media_in_tool_results(provider, model):
         return True
     from agent.image_routing import _lookup_supports_vision

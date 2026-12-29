@@ -131,6 +131,38 @@ class TestSupportsMediaInToolResults:
         finally:
             clear_runtime_main()
 
+    def test_gemini_model_versions_in_tool_results(self):
+        """Native Gemini 3+/4+ (including unversioned gemini-helium) accepts multimodal
+        functionResponse; pre-3.0 and legacy unversioned aliases do not."""
+        assert _supports_media_in_tool_results("gemini", "gemini-3-flash-preview") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-3.8-flash") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-4-argon") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-helium") is True
+        assert _supports_media_in_tool_results("google", "gemini-4-helium") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-2.5-pro") is False
+        assert _supports_media_in_tool_results("gemini", "gemini-2.5-flash") is False
+        assert _supports_media_in_tool_results("gemini", "gemini-2.0-flash") is False
+        assert _supports_media_in_tool_results("gemini", "gemini-flash-latest") is False
+        assert _supports_media_in_tool_results("gemini", "gemini-exp-1206") is False
+        assert _supports_media_in_tool_results("gemini", "gemini-pro-3") is False
+
+    def test_gemini_tool_images_follow_the_selected_endpoint(self):
+        from agent.auxiliary_client import scoped_runtime_main
+        from tools.vision_tools import _accepts_tool_result_images
+
+        native = "https://generativelanguage.googleapis.com/v1beta"
+        compat = native + "/openai"
+        cfg = {
+            "model": {"provider": "gemini", "base_url": compat},
+            "providers": {"gemini": {"base_url": native}},
+        }
+        with scoped_runtime_main({}):
+            assert not _accepts_tool_result_images("gemini", "gemini-helium", cfg)
+        for endpoint, allowed in [(native, True), (compat, False)]:
+            runtime = {"provider": "gemini", "model": "gemini-helium", "base_url": endpoint}
+            with scoped_runtime_main(runtime):
+                assert _accepts_tool_result_images("gemini", "gemini-helium", cfg) is allowed
+
 
 # ─── _build_native_vision_tool_result ────────────────────────────────────────
 
@@ -464,3 +496,101 @@ class TestHandleVisionAnalyzeFastPath:
         assert isinstance(result, str)
         assert json.loads(result) == {"sentinel": "aux-path"}
         mock_aux.assert_called_once()
+
+    def test_session_switched_to_gemini_falls_back_to_aux_over_anthropic_default(self, tmp_path):
+        """When config.yaml defaults to Claude but the session runs a Gemini route that
+        cannot accept tool-result images, vision_analyze must fall back to aux text (#179047)."""
+        img = tmp_path / "x.png"
+        img.write_bytes(_TINY_PNG)
+
+        async def _aux_sentinel(*args, **kwargs):
+            return '{"sentinel": "aux-path"}'
+
+        cfg = {
+            "model": {"default": "claude-opus-5-5", "provider": "anthropic"},
+            "auxiliary": {"vision": {"provider": "auto"}},
+        }
+        from agent.auxiliary_client import set_runtime_main, clear_runtime_main
+        from agent import image_routing
+
+        set_runtime_main("gemini", "gemini-2.5-pro")
+        try:
+            with patch("hermes_cli.config.load_config", return_value=cfg), patch.object(
+                image_routing, "_lookup_supports_vision", return_value=True
+            ), patch(
+                "tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel
+            ) as mock_aux:
+                coro = _handle_vision_analyze({"image_url": str(img), "question": "describe"})
+                result = asyncio.get_event_loop().run_until_complete(coro)
+        finally:
+            clear_runtime_main()
+
+        assert isinstance(result, str)
+        assert json.loads(result) == {"sentinel": "aux-path"}
+        mock_aux.assert_called_once()
+
+
+class TestRuntimeMainRepublishOnRouteSwap:
+    """Mid-turn route swaps must republish runtime main so vision gates track the live route (#147539)."""
+
+    def test_republish_helper_updates_bound_context_only(self):
+        from types import SimpleNamespace
+        from agent.auxiliary_client import (
+            _RUNTIME_MAIN_CONTEXT,
+            _read_main_model,
+            _read_main_provider,
+            clear_runtime_main,
+            scoped_runtime_main,
+        )
+        from agent.route_binding import republish_runtime_main_if_bound
+
+        agent = SimpleNamespace(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            requested_provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key="",
+            api_mode="chat_completions",
+            auth_mode="",
+            session_id="sess-1",
+        )
+        clear_runtime_main()
+        # Unbound context must stay unbound (no cross-session leakage).
+        republish_runtime_main_if_bound(agent)
+        assert _RUNTIME_MAIN_CONTEXT.get() is None
+
+        # Bound turn context immediately reflects the swapped route.
+        with scoped_runtime_main({"provider": "anthropic", "model": "claude-opus-5-5"}):
+            assert (_read_main_provider(), _read_main_model()) == ("anthropic", "claude-opus-5-5")
+            republish_runtime_main_if_bound(agent)
+            assert (_read_main_provider(), _read_main_model()) == ("gemini", "gemini-2.5-flash")
+        assert _RUNTIME_MAIN_CONTEXT.get() is None
+
+
+def test_runtime_main_follows_fallback_and_restoration():
+    """#147539: check the live gate through both sides of an actual agent route swap."""
+    from agent.auxiliary_client import _read_main_model, _read_main_provider, scoped_runtime_main
+    from agent.route_binding import RouteEntryClient, bind_route_entry
+    from agent.agent_runtime_helpers import restore_primary_runtime
+    from hermes_constants import get_hermes_home
+    from openai import OpenAI
+    from run_agent import AIAgent
+    from tools.vision_tools import _should_use_native_vision_fast_path
+
+    cfg = {"model": {"provider": "anthropic", "default": "claude-opus-5-5"}, "agent": {"image_input_mode": "native"}}
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(cfg), encoding="utf-8")
+    primary = {"provider": "anthropic", "model": "claude-opus-5-5", "base_url": "https://api.anthropic.com"}
+    agent = AIAgent(**primary, api_key="fixture", quiet_mode=True, skip_memory=True, skip_context_files=True,
+                    enabled_toolsets=[])
+    entry = {"provider": "gemini", "model": "gemini-helium", "api_mode": "chat_completions"}
+    endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
+    with scoped_runtime_main(primary), OpenAI(api_key="fixture", base_url=endpoint) as client:
+        assert _should_use_native_vision_fast_path()
+        route = RouteEntryClient(client, entry["model"], True, entry["api_mode"], None)
+        with patch("agent.route_binding.resolve_route_entry_client", return_value=route):
+            assert bind_route_entry(agent, entry, entry["provider"], entry["model"])
+        assert (_read_main_provider(), _read_main_model()) == ("gemini", "gemini-helium")
+        assert not _should_use_native_vision_fast_path()
+        assert restore_primary_runtime(agent)
+        assert (_read_main_provider(), _read_main_model()) == ("anthropic", "claude-opus-5-5")
+        assert _should_use_native_vision_fast_path()

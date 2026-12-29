@@ -402,10 +402,11 @@ def replay_recent_images(api_messages: list[dict[str, Any]], keep: int,
 def _turn_replay_window(agent: Any) -> tuple[int, bool]:
     """User images to replay this turn (0 unless the model takes images natively) and whether the route
     also takes them inside tool results. Resolved once per turn (keyed on the turn's frozen admission
-    clock and the model), not per tool-loop request."""
+    clock and route). The same Gemini model can change tool-image support when its endpoint changes."""
     provider = (getattr(agent, "provider", "") or "").strip()
     model = (getattr(agent, "model", "") or "").strip()
-    key = (getattr(agent, "_current_turn_timestamp", None), provider, model)
+    base_url = str(getattr(agent, "base_url", "") or "").strip()
+    key = (getattr(agent, "_current_turn_timestamp", None), provider, model, base_url)
     cached = getattr(agent, "_image_replay_window", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -417,7 +418,7 @@ def _turn_replay_window(agent: Any) -> tuple[int, bool]:
     keep = resolve_replay_recent_images(cfg)
     if keep > 0 and decide_image_input_mode(provider, model, cfg) != "native":
         keep = 0
-    window = (keep, keep > 0 and _accepts_tool_result_images(provider, model, cfg))
+    window = (keep, keep > 0 and _accepts_tool_result_images(provider, model, cfg, base_url=base_url))
     agent._image_replay_window = (key, window)
     return window
 

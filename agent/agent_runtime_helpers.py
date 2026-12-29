@@ -1856,12 +1856,11 @@ def _finish_switch(agent, new_provider, old_norm, new_norm) -> None:
     # otherwise a failed turn silently re-activates the provider the user just rejected.
     fallback_chain = list(getattr(agent, "_fallback_chain", []) or [])
     if old_norm and new_norm and old_norm != new_norm:
-        fallback_chain = [
-            entry for entry in fallback_chain
-            if (entry.get("provider") or "").strip().lower() not in {old_norm, new_norm}
-        ]
+        fallback_chain = [e for e in fallback_chain if (e.get("provider") or "").strip().lower() not in {old_norm, new_norm}]
     agent._fallback_chain = fallback_chain
     agent._fallback_model = fallback_chain[0] if fallback_chain else None
+    from agent.route_binding import republish_runtime_main_if_bound
+    republish_runtime_main_if_bound(agent)
     # Apply the switched-to provider's request_overrides (custom_providers extra_body).
     try:
         _apply_switched_provider_request_overrides(agent, new_provider)
